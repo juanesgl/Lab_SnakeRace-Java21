@@ -3,6 +3,25 @@
 **Escuela Colombiana de Ingeniería – Arquitecturas de Software**  
 Laboratorio de programación concurrente: condiciones de carrera, sincronización y colecciones seguras.
 
+
+
+### Integrantes del equipo:
+
+| Nombre                                                     | Rol        |
+|------------------------------------------------------------|------------|
+| [Juan David Valero Abril](https://github.com/Valero25)     | Estudiante |
+| [Juan Esteban Sanchez Garcia](https://github.com/juanesgl) | Estudiante |
+
+--- 
+
+### Respuestas de cada parte
+
+
+
+[Respuestas de la parte 1](respuestas/Parte1.md)
+
+[Respuestas de la parte 2](respuestas/Parte2.md)
+
 ---
 
 ## Requisitos
