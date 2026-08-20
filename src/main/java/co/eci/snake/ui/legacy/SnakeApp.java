@@ -1,26 +1,37 @@
 package co.eci.snake.ui.legacy;
 
+import co.eci.snake.concurrency.PauseControl;
 import co.eci.snake.concurrency.SnakeRunner;
 import co.eci.snake.core.Board;
 import co.eci.snake.core.Direction;
 import co.eci.snake.core.Position;
+import co.eci.snake.core.RaceTracker;
 import co.eci.snake.core.Snake;
 import co.eci.snake.core.engine.GameClock;
 
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.ActionEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class SnakeApp extends JFrame {
+
+  private enum UiState { STOPPED, RUNNING, PAUSED }
 
   private final Board board;
   private final GamePanel gamePanel;
   private final JButton actionButton;
   private final GameClock clock;
+  private final PauseControl pauseControl;
+  private final RaceTracker tracker = new RaceTracker();
+  private final ExecutorService exec;
   private final java.util.List<Snake> snakes = new java.util.ArrayList<>();
+  private UiState uiState = UiState.STOPPED;
 
   public SnakeApp() {
     super("The Snake Race");
@@ -28,14 +39,16 @@ public final class SnakeApp extends JFrame {
 
     int N = Integer.getInteger("snakes", 2);
     for (int i = 0; i < N; i++) {
-      int x = 2 + (i * 3) % board.width();
-      int y = 2 + (i * 2) % board.height();
+      int x = (2 + (i * 3)) % board.width();
+      int y = (2 + (i * 2)) % board.height();
       var dir = Direction.values()[i % Direction.values().length];
       snakes.add(Snake.of(x, y, dir));
     }
+    snakes.forEach(tracker::register);
+    this.pauseControl = new PauseControl(snakes.size());
 
-    this.gamePanel = new GamePanel(board, () -> snakes);
-    this.actionButton = new JButton("Action");
+    this.gamePanel = new GamePanel(board, () -> snakes, this::statusText);
+    this.actionButton = new JButton("Iniciar");
 
     setLayout(new BorderLayout());
     add(gamePanel, BorderLayout.CENTER);
@@ -47,16 +60,23 @@ public final class SnakeApp extends JFrame {
 
     this.clock = new GameClock(60, () -> SwingUtilities.invokeLater(gamePanel::repaint));
 
-    var exec = Executors.newVirtualThreadPerTaskExecutor();
-    snakes.forEach(s -> exec.submit(new SnakeRunner(s, board)));
+    this.exec = Executors.newVirtualThreadPerTaskExecutor();
 
-    actionButton.addActionListener((ActionEvent e) -> togglePause());
+    addWindowListener(new WindowAdapter() {
+      @Override
+      public void windowClosing(WindowEvent e) {
+        clock.close();
+        exec.shutdownNow();
+      }
+    });
+
+    actionButton.addActionListener((ActionEvent e) -> onActionButton());
 
     gamePanel.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke("SPACE"), "pause");
     gamePanel.getActionMap().put("pause", new AbstractAction() {
       @Override
       public void actionPerformed(ActionEvent e) {
-        togglePause();
+        togglePauseResume();
       }
     });
 
@@ -125,22 +145,74 @@ public final class SnakeApp extends JFrame {
     }
 
     setVisible(true);
-    clock.start();
   }
 
-  private void togglePause() {
-    if ("Action".equals(actionButton.getText())) {
-      actionButton.setText("Resume");
-      clock.pause();
-    } else {
-      actionButton.setText("Action");
-      clock.resume();
+  private void onActionButton() {
+    switch (uiState) {
+      case STOPPED -> startGame();
+      case RUNNING -> pauseGame();
+      case PAUSED -> resumeGame();
     }
+  }
+
+  private void togglePauseResume() {
+    if (uiState == UiState.RUNNING) {
+      pauseGame();
+    } else if (uiState == UiState.PAUSED) {
+      resumeGame();
+    }
+  }
+
+  private void startGame() {
+    uiState = UiState.RUNNING;
+    actionButton.setText("Pausar");
+    clock.start();
+    snakes.forEach(s -> exec.submit(new SnakeRunner(s, board, pauseControl, tracker)));
+  }
+
+  private void pauseGame() {
+    uiState = UiState.PAUSED;
+    actionButton.setText("Reanudar");
+    clock.pause();
+    pauseControl.pause();
+
+    Thread.ofVirtual().start(() -> {
+      try {
+        pauseControl.awaitSuspension(1500);
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+      }
+      SwingUtilities.invokeLater(gamePanel::repaint);
+    });
+  }
+
+  private void resumeGame() {
+    uiState = UiState.RUNNING;
+    actionButton.setText("Pausar");
+    pauseControl.resume();
+    clock.resume();
+  }
+
+  private String statusText() {
+    var sb = new StringBuilder("Estado: ").append(uiState);
+    sb.append(" | Más larga viva: ");
+    var longest = tracker.longestAlive();
+    sb.append(longest.map(s -> label(s) + " (long. " + s.length() + ")").orElse("-"));
+    sb.append(" | Peor: ");
+    var worst = tracker.worstSnake();
+    sb.append(worst.map(s -> label(s) + " (murió " + tracker.deathRank(s) + "º)").orElse("sin muertes"));
+    return sb.toString();
+  }
+
+  private String label(Snake s) {
+    int idx = snakes.indexOf(s);
+    return idx == 0 ? "J1" : (idx == 1 ? "J2" : "S" + (idx + 1));
   }
 
   public static final class GamePanel extends JPanel {
     private final Board board;
     private final Supplier snakesSupplier;
+    private final java.util.function.Supplier<String> statusSupplier;
     private final int cell = 20;
 
     @FunctionalInterface
@@ -148,9 +220,10 @@ public final class SnakeApp extends JFrame {
       List<Snake> get();
     }
 
-    public GamePanel(Board board, Supplier snakesSupplier) {
+    public GamePanel(Board board, Supplier snakesSupplier, java.util.function.Supplier<String> statusSupplier) {
       this.board = board;
       this.snakesSupplier = snakesSupplier;
+      this.statusSupplier = statusSupplier;
       setPreferredSize(new Dimension(board.width() * cell + 1, board.height() * cell + 40));
       setBackground(Color.WHITE);
     }
@@ -226,6 +299,11 @@ public final class SnakeApp extends JFrame {
         }
         idx++;
       }
+
+      // Barra de estado (resumen de carrera)
+      g2.setColor(Color.BLACK);
+      g2.drawString(statusSupplier.get(), 8, board.height() * cell + 20);
+
       g2.dispose();
     }
   }

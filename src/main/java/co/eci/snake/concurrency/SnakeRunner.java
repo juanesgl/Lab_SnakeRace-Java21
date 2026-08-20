@@ -2,6 +2,7 @@ package co.eci.snake.concurrency;
 
 import co.eci.snake.core.Board;
 import co.eci.snake.core.Direction;
+import co.eci.snake.core.RaceTracker;
 import co.eci.snake.core.Snake;
 
 import java.util.concurrent.ThreadLocalRandom;
@@ -9,23 +10,31 @@ import java.util.concurrent.ThreadLocalRandom;
 public final class SnakeRunner implements Runnable {
   private final Snake snake;
   private final Board board;
-  private final int baseSleepMs = 80;
-  private final int turboSleepMs = 40;
+  private final PauseControl pauseControl;
+  private final RaceTracker tracker;
+  private final int baseSleepMs;
+  private final int turboSleepMs;
   private int turboTicks = 0;
 
-  public SnakeRunner(Snake snake, Board board) {
+  public SnakeRunner(Snake snake, Board board, PauseControl pauseControl, RaceTracker tracker) {
     this.snake = snake;
     this.board = board;
+    this.pauseControl = pauseControl;
+    this.tracker = tracker;
+    this.baseSleepMs = Integer.getInteger("snake.baseSleepMs", 80);
+    this.turboSleepMs = Integer.getInteger("snake.turboSleepMs", 40);
   }
 
   @Override
   public void run() {
     try {
       while (!Thread.currentThread().isInterrupted()) {
+        pauseControl.awaitIfPaused();
         maybeTurn();
         var res = board.step(snake);
         if (res == Board.MoveResult.HIT_OBSTACLE) {
-          randomTurn();
+          tracker.recordDeath(snake);
+          break;
         } else if (res == Board.MoveResult.ATE_TURBO) {
           turboTicks = 100;
         }
@@ -35,6 +44,8 @@ public final class SnakeRunner implements Runnable {
       }
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();
+    } finally {
+      pauseControl.retire();
     }
   }
 
