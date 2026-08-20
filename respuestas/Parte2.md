@@ -4,106 +4,90 @@
 
 ## 1) Análisis de concurrencia
 
-##### 1. Autonomía de las Serpientes mediante Hilos
+##### 1. Cómo le damos autonomía a cada serpiente
 
-El programa asigna independencia a cada serpiente delegando su ciclo de vida a un hilo de ejecución propio mediante la API de **Virtual Threads** de Java.
+Cada serpiente se mueve por su cuenta porque su ciclo de vida completo corre en un hilo propio, usando la API de **Virtual Threads** de Java 21.
 
-## Creación de Hilos
+## Creación de los hilos
 
-En `SnakeApp`, se genera un ejecutor liviano utilizando `Executors.newVirtualThreadPerTaskExecutor()`.
+En `SnakeApp` se crea un ejecutor liviano con `Executors.newVirtualThreadPerTaskExecutor()`.
 
-## Asignación de Tareas
+## Asignación de tareas
 
-Por cada serpiente en la lista `snakes`, se envía una instancia de `SnakeRunner` (que implementa `Runnable`) al ejecutor mediante `exec.submit(...)`.
+Por cada serpiente de la lista `snakes` se manda una instancia de `SnakeRunner` (que implementa `Runnable`) al ejecutor, con `exec.submit(...)`.
 
-## Bucle Independiente de Ejecución
+## El bucle de cada serpiente
 
-Cada hilo ejecuta el método `run()` de forma asíncrona. Dentro de un ciclo `while`, la serpiente:
+Cada hilo corre el `run()` de forma independiente de los demás. Dentro de un `while`, la serpiente:
 
-- Toma decisiones autónomas de dirección mediante `maybeTurn()`.
-- Interactúa con el estado global mediante `board.step(snake)`.
-- Gestiona su propia velocidad modificando la pausa de ejecución mediante `Thread.sleep(sleep)`.
-
----
-
-##### 2. Condiciones de Carrera y Colecciones No Seguras
-
-## Condiciones de Carrera (Race Conditions)
-
-### Lectura/Escritura del cuerpo de la serpiente
-
-El hilo virtual de la serpiente ejecuta `advance()`, modificando internamente la lista `body`. Al mismo tiempo, el hilo de la interfaz gráfica (**EDT de Swing**) ejecuta `snapshot()` a través de `GamePanel.paintComponent()` para redibujar la pantalla.
-
-La lectura no sincronizada mientras se agregan o eliminan elementos puede provocar estados inconsistentes.
-
-### Mutación concurrente de dirección
-
-El método `turn()` puede ser invocado en paralelo por el usuario desde la UI (evento de teclado en el EDT) y por la propia serpiente desde su hilo virtual mediante `randomTurn()`.
-
-Dado que la verificación de giros de 180° no es una operación atómica, la serpiente puede terminar en un estado de movimiento inválido.
-
-## Colecciones y Estructuras No Seguras (Thread-Unsafe)
-
-El cuerpo de la serpiente utiliza `ArrayDeque<Position>`.
-
-Esta estructura no cuenta con mecanismos de sincronización interna. Si el hilo de renderizado ejecuta `new ArrayDeque<>(body)` simultáneamente con operaciones como `addFirst()` o `removeLast()` en `advance()`, pueden producirse excepciones como `ConcurrentModificationException` o inconsistencias en la estructura interna.
+- Decide si gira o no, de forma autónoma, con `maybeTurn()`.
+- Interactúa con el estado global llamando a `board.step(snake)`.
+- Controla su propia velocidad con `Thread.sleep(sleep)`.
 
 ---
 
-##### 3. Sincronización Innecesaria, Espera Activa e Ineficiencias
+##### 2. Condiciones de carrera y colecciones no seguras que encontramos
 
-## Sincronización Innecesaria y Cuellos de Botella
+## Condiciones de carrera
 
-### Serialización del tablero mediante `synchronized`
+### Lectura/escritura del cuerpo de la serpiente
 
-En la clase `Board`, el método `step()` está marcado como `synchronized`.
+El hilo de la serpiente ejecuta `advance()`, que modifica la lista `body`. Al mismo tiempo, el hilo de la interfaz gráfica (el EDT de Swing) llama a `snapshot()` desde `GamePanel.paintComponent()` para poder dibujar el tablero. Si esa lectura no está sincronizada con las modificaciones, se puede terminar leyendo un estado a medias.
 
-Al abarcar la lógica completa de movimiento, verificación de colisiones y actualización del estado bajo un único candado sobre el objeto (`this`), se fuerza a todas las serpientes a esperar para poder moverse.
+### Cambios de dirección en paralelo
 
-Esto reduce significativamente el paralelismo real de los hilos virtuales.
+El método `turn()` lo puede llamar tanto el jugador desde el teclado (evento del EDT) como la propia serpiente desde su hilo, a través de `randomTurn()`. Como la verificación de "no permitir un giro de 180°" no es una sola operación atómica, dos llamadas casi simultáneas pueden dejar a la serpiente con un movimiento inválido.
 
-### Copias defensivas en el hilo de renderizado
+## Colecciones que no eran thread-safe
 
-Métodos como `mice()`, `obstacles()` y `turbo()` en `Board` también están sincronizados y retornan nuevas colecciones, por ejemplo `new HashSet<>()`.
+El cuerpo de la serpiente se guardaba en un `ArrayDeque<Position>`, que no tiene ningún tipo de sincronización interna. Si el hilo de renderizado hace `new ArrayDeque<>(body)` justo cuando el hilo de la serpiente está en medio de un `addFirst()` o un `removeLast()` dentro de `advance()`, el resultado puede ser una `ConcurrentModificationException` o, peor, una estructura interna corrupta.
 
-Al ejecutarse en cada fotograma del panel visual (aproximadamente **60 FPS**), estas operaciones generan contención innecesaria sobre el tablero y aumentan la presión sobre el recolector de basura (**GC**).
+---
 
-## Espera Activa y Desperdicio de Recursos
+##### 3. Sincronización de más, espera activa y otras ineficiencias
 
-### Falsa pausa: ejecución descontrolada
+## Sincronización más amplia de lo necesario
 
-`GameClock.pause()` detiene únicamente la orden de redibujado visual.
+### `step()` serializaba todo el tablero
 
-Los hilos de `SnakeRunner` no consultan la variable `GameState`, por lo que continúan ejecutando `board.step()` y modificando el estado del juego aun cuando este figura como **pausado**.
+En `Board`, el método `step()` estaba marcado completo como `synchronized`. Como ahí adentro se hacía todo —cálculo del movimiento, revisión de colisiones y actualización del estado— con un solo candado sobre `this`, cada serpiente tenía que esperar su turno para moverse aunque su movimiento no tuviera nada que ver con el de las demás. Eso le quitaba bastante paralelismo real a los hilos virtuales.
 
-### Espera activa por reintentos en `randomEmpty()`
+### Copias defensivas en cada frame
 
-El método busca casillas libres mediante un ciclo `do-while` que genera posiciones aleatorias.
+Métodos como `mice()`, `obstacles()` y `turbo()` en `Board` también estaban sincronizados y devolvían colecciones nuevas (`new HashSet<>()`, por ejemplo) cada vez que se llamaban. Como el panel los llama en cada fotograma (más o menos a 60 FPS), esto generaba contención innecesaria sobre el tablero y le metía presión extra al recolector de basura.
 
-A medida que la cuadrícula se llena, el hilo debe realizar cada vez más intentos para encontrar una posición disponible, consumiendo ciclos de CPU innecesariamente antes de alcanzar el límite establecido por `guard`.
+## Espera activa y CPU desperdiciada
+
+### Una pausa que en realidad no pausaba nada
+
+`GameClock.pause()` únicamente detenía el redibujado. Los `SnakeRunner` nunca consultaban el `GameState`, así que seguían llamando a `board.step()` y moviendo serpientes aunque la UI mostrara todo "pausado".
+
+### Reintentos en `randomEmpty()`
+
+Este método buscaba una casilla libre con un `do-while` que iba probando posiciones al azar. A medida que el tablero se llena, cada vez cuesta más encontrar una casilla vacía, así que el hilo termina gastando ciclos de CPU en intentos fallidos antes de toparse con el límite (`guard`).
 
 ---
 
 ## 2) Correcciones mínimas y regiones críticas
 
-El criterio general aplicado fue: **cada corrección es mínima y local**, utiliza mecanismos de `java.util.concurrent` en lugar de esperas activas o sondeos manuales, y sincroniza únicamente la región que realmente genera la condición de carrera. A continuación se detalla cada cambio con su riesgo asociado.
+La idea general que seguimos en todos los cambios fue la misma: tocar lo mínimo necesario, usar herramientas de `java.util.concurrent` en vez de banderas revisadas a mano, y sincronizar solo la parte que de verdad genera la condición de carrera (nada de candados "por si acaso"). Abajo va cada cambio con el riesgo que resolvía.
 
 ---
 
-### 2.1. Pausa real mediante señales (`Condition`) — eliminación de la espera activa
+### 2.1. Pausa real con `Condition` — se acabó la espera activa
 
 **Archivos:** `concurrency/PauseControl.java` (nuevo), `concurrency/SnakeRunner.java`, `ui/legacy/SnakeApp.java`
 
-**Riesgo original:** `GameClock.pause()` solo detenía el redibujado; los hilos de `SnakeRunner` ignoraban el estado del juego y seguían ejecutando `board.step()`. La solución ingenua (un ciclo `while (paused) { }` o sondear un flag con `sleep` corto) habría introducido una **espera activa**: hilos consumiendo CPU sin avanzar trabajo.
+**El problema:** `GameClock.pause()` solo apagaba el redibujado, mientras los `SnakeRunner` seguían llamando `board.step()` sin enterarse de nada. La solución fácil hubiera sido algo como `while (paused) { }` o sondear un flag con `sleep` corto, pero eso es justo la espera activa que queríamos evitar: hilos girando sin avanzar trabajo real, solo quemando CPU.
 
-**Corrección aplicada:** se creó `PauseControl`, basado en `ReentrantLock` + `Condition`:
+**Qué hicimos:** creamos `PauseControl`, apoyado en un `ReentrantLock` con su `Condition`:
 
 ```java
 public void awaitIfPaused() throws InterruptedException {
   lock.lock();
   try {
     while (paused) {
-      resumed.await();   // el hilo queda ESTACIONADO, no gira
+      resumed.await();   // el hilo queda estacionado, no gira en vacío
     }
   } finally {
     lock.unlock();
@@ -111,19 +95,19 @@ public void awaitIfPaused() throws InterruptedException {
 }
 ```
 
-Cada `SnakeRunner` invoca `pauseControl.awaitIfPaused()` al inicio de cada iteración, y `togglePause()` en la UI gobierna tanto el reloj de renderizado como esta barrera.
+Cada `SnakeRunner` llama a `pauseControl.awaitIfPaused()` al empezar cada vuelta de su ciclo, y `togglePause()` en la UI controla tanto el reloj de renderizado como esta barrera.
 
-**Justificación:** `Condition.await()` estaciona el hilo virtual (lo saca del planificador) hasta que otro hilo invoque `signalAll()` en `resume()`. El costo de CPU de un hilo pausado es **cero**, frente al giro constante de una espera activa. El patrón "verificar condición en ciclo dentro del `await`" además protege contra despertares espurios (*spurious wakeups*), tal como exige la documentación de la API.
+**Por qué funciona:** `Condition.await()` saca al hilo del planificador hasta que otro hilo llame `signalAll()` en `resume()`. Un hilo pausado así cuesta CPU cero, comparado con el gasto constante de una espera activa. Además, comprobar la condición dentro de un `while` (y no de un `if`) nos protege de los despertares espurios, tal como recomienda la documentación de la API.
 
 ---
 
-### 2.2. Ciclo de vida gestionado por el ejecutor (interrupción cooperativa)
+### 2.2. El ejecutor administra el ciclo de vida de los hilos
 
 **Archivo:** `ui/legacy/SnakeApp.java`
 
-**Riesgo original:** los hilos virtuales se enviaban a un ejecutor local sin guardar la referencia, por lo que los bucles de las serpientes nunca terminaban de forma controlada: sobrevivían como hilos huérfanos aunque el juego estuviera cerrado.
+**El problema:** los hilos virtuales se mandaban a un ejecutor local sin guardar la referencia a ese ejecutor. Como consecuencia, no había manera controlada de terminar los bucles de las serpientes: si el juego se cerraba, esos hilos podían quedar corriendo huérfanos.
 
-**Corrección aplicada:** el `ExecutorService` pasó a ser campo de la clase y, al cerrar la ventana, se invoca `exec.shutdownNow()` junto con `clock.close()`:
+**Qué hicimos:** el `ExecutorService` pasó a ser un campo de la clase, y al cerrar la ventana llamamos a `exec.shutdownNow()` junto con `clock.close()`:
 
 ```java
 addWindowListener(new WindowAdapter() {
@@ -134,17 +118,17 @@ addWindowListener(new WindowAdapter() {
 });
 ```
 
-**Justificación:** `shutdownNow()` interrumpe los hilos usando el mecanismo estándar de la librería; el bucle de `SnakeRunner` ya era cooperativo (`isInterrupted()` + manejo de `InterruptedException` que restaura el flag). No se añadió ningún candado nuevo: la finalización se resuelve con señales de interrupción, no con estados compartidos adicionales.
+**Por qué funciona:** `shutdownNow()` interrumpe los hilos por el mecanismo estándar de la librería, y el bucle de `SnakeRunner` ya estaba escrito de forma cooperativa (revisa `isInterrupted()` y maneja `InterruptedException` restaurando el flag). No hicimos falta ningún candado nuevo para esto: basta con la señal de interrupción.
 
 ---
 
-### 2.3. Dirección atómica sin bloqueo (`AtomicReference` + CAS)
+### 2.3. Dirección sin candado, con `AtomicReference` y CAS
 
 **Archivo:** `core/Snake.java`
 
-**Riesgo original:** `turn()` hacía un *check-then-act* sobre `volatile Direction`: leer la dirección actual, evaluar si el giro es de 180° y asignar. Entre la lectura y la escritura puede interponerse otro hilo (teclado del jugador en el EDT vs. `randomTurn()` del hilo virtual), produciendo giros inválidos o perdidos. `volatile` garantiza visibilidad pero **no atomicidad** compuesta.
+**El problema:** `turn()` hacía un *leer-y-luego-decidir* sobre una `Direction volatile`: leía la dirección actual, revisaba si el giro pedido era de 180° y, si no, la asignaba. Entre esa lectura y esa escritura se podía meter otro hilo (el teclado del jugador desde el EDT contra `randomTurn()` desde el hilo virtual de la serpiente), y el resultado era un giro inválido o simplemente perdido. `volatile` nos daba visibilidad entre hilos, pero no hacía atómica esa secuencia de leer-decidir-escribir.
 
-**Corrección aplicada:**
+**Qué hicimos:**
 
 ```java
 private final AtomicReference<Direction> direction;
@@ -154,17 +138,17 @@ public void turn(Direction dir) {
 }
 ```
 
-**Justificación:** `updateAndGet` ejecuta la función de decisión bajo un bucle CAS interno: la verificación anti-reversión y la asignación pasan a ser **una sola operación atómica**, sin bloqueos explícitos ni contención entre jugadores. La región crítica quedó reducida exactamente al campo que la necesitaba.
+**Por qué funciona:** `updateAndGet` corre la función de decisión dentro de un ciclo CAS interno, así que la verificación anti-reversa y la asignación quedan como una sola operación atómica, sin candados explícitos ni que un jugador tenga que esperar al otro. La región crítica terminó siendo exactamente el campo que la necesitaba, ni un poco más.
 
 ---
 
-### 2.4. Cuerpo de la serpiente bajo monitor privado
+### 2.4. El cuerpo de la serpiente, bajo su propio candado privado
 
 **Archivo:** `core/Snake.java`
 
-**Riesgo original:** `advance()` (hilo de la serpiente) mutaba un `ArrayDeque` mientras `snapshot()` (EDT, en `paintComponent`) lo copiaba y `head()` lo leía desde `Board.step()`. Al no ser thread-safe, esto provoca `ConcurrentModificationException` o lecturas de estructura interna corrupta.
+**El problema:** `advance()` (desde el hilo de la serpiente) mutaba el `ArrayDeque`, mientras `snapshot()` (desde el EDT, en `paintComponent`) lo copiaba y `head()` lo leía desde `Board.step()`. Como el `ArrayDeque` no es thread-safe, esto era una receta directa para `ConcurrentModificationException` o para dejar la estructura interna corrupta.
 
-**Corrección aplicada:** monitor privado `bodyLock` que cubre **solo** las tres operaciones sobre la estructura:
+**Qué hicimos:** un monitor privado, `bodyLock`, que cubre únicamente las tres operaciones que tocan el deque:
 
 ```java
 public Deque<Position> snapshot() {
@@ -172,17 +156,17 @@ public Deque<Position> snapshot() {
 }
 ```
 
-**Justificación:** la región crítica real es exclusivamente la manipulación del deque; sincronizar métodos enteros de la serpiente (o su clase completa) habría sido un bloqueo amplio innecesario. Se usa un monitor **privado** para que ningún código externo pueda retener el candado. El orden de adquisición siempre es tablero → serpiente (nunca inverso), por lo que no hay posibilidad de *deadlock* circular. La copia defensiva en `snapshot()` ocurre dentro de la sección crítica, entregando al renderizador una vista inmutable y consistente.
+**Por qué funciona:** la región crítica real es solo la manipulación del deque; sincronizar métodos completos de `Snake` (o toda la clase) hubiera sido bloquear de más sin necesidad. Usamos un candado privado justamente para que ningún código externo pueda quedárselo. El orden de adquisición siempre va de tablero a serpiente, nunca al revés, así que no hay forma de que se arme un deadlock circular entre ambos. La copia dentro de `snapshot()` se hace adentro de la sección crítica, para que el renderizador reciba una vista consistente y ya inmutable.
 
 ---
 
-### 2.5. Tablero: colecciones concurrentes para la lectura del render
+### 2.5. Colecciones concurrentes en el tablero, para que el render no compita por el candado
 
 **Archivo:** `core/Board.java`
 
-**Riesgo original:** los accesores `mice()`, `obstacles()`, `turbo()` y `teleports()` estaban sincronizados y creaban copias defensivas completas en cada fotograma (~60 FPS). Esto generaba contención contra los hilos de juego y presión extra sobre el GC. Además, cuatro lecturas sincronizadas independientes no constituían una instantánea coherente del tablero.
+**El problema:** los accesores `mice()`, `obstacles()`, `turbo()` y `teleports()` estaban sincronizados y armaban una copia defensiva completa en cada frame (unos 60 por segundo). Eso generaba contención contra los hilos de las serpientes y le metía trabajo extra al garbage collector. Y encima, cuatro lecturas sincronizadas por separado ni siquiera garantizaban una foto coherente del tablero completo.
 
-**Corrección aplicada:** las colecciones internas ahora son concurrentes (`ConcurrentHashMap.newKeySet()` y `ConcurrentHashMap`) y los accesores devuelven vistas no modificables **sin copiar y sin tomar candado**:
+**Qué hicimos:** cambiamos las colecciones internas a versiones concurrentes (`ConcurrentHashMap.newKeySet()` y `ConcurrentHashMap`), y los accesores ahora devuelven vistas no modificables sin copiar nada y sin tomar ningún candado:
 
 ```java
 private final Set<Position> mice = ConcurrentHashMap.newKeySet();
@@ -190,17 +174,17 @@ private final Set<Position> mice = ConcurrentHashMap.newKeySet();
 public Set<Position> mice() { return java.util.Collections.unmodifiableSet(mice); }
 ```
 
-**Justificación:** la iteración sobre colecciones concurrentes es débilmente consistente: nunca lanza `ConcurrentModificationException` y refleja un estado válido (quizá ligeramente anterior) del tablero, que es semánticamente aceptable para dibujar un fotograma. El EDT dejó de competir por el candado del tablero y desapareció la asignación de colecciones temporales por frame.
+**Por qué funciona:** iterar sobre una colección concurrente es débilmente consistente: nunca lanza `ConcurrentModificationException` y siempre refleja un estado válido del tablero (aunque sea un instante anterior), lo cual es perfectamente aceptable para pintar un frame. El EDT dejó de pelear por el candado del tablero, y desaparecieron las colecciones temporales que se creaban en cada frame.
 
 ---
 
-### 2.6. Región crítica estrecha en `step()` con `ReentrantLock`
+### 2.6. Una región crítica angosta en `step()`, con `ReentrantLock`
 
 **Archivo:** `core/Board.java`
 
-**Riesgo original:** `step()` estaba declarado `synchronized` completo. La atomicidad entre serpientes sí es necesaria (dos serpientes que llegan a la misma casilla no deben comerse el mismo ratón dos veces), pero el candado cubría también el cálculo geométrico puro de la siguiente posición, que no toca estado compartido.
+**El problema:** `step()` era `synchronized` completo. Sí necesitamos atomicidad entre serpientes —dos que llegan al mismo tiempo a la misma casilla no se pueden comer el mismo ratón dos veces—, pero el candado también cubría el cálculo geométrico de la siguiente posición, que es puro cómputo y no toca nada compartido.
 
-**Corrección aplicada:** el cálculo de `next` (función pura de la serpiente) se movió **fuera** del candado, y la sección crítica quedó reducida a la secuencia de verificación-mutación sobre el estado compartido, protegida por un `ReentrantLock` privado:
+**Qué hicimos:** movimos el cálculo de `next` (una función pura, solo depende de la serpiente) fuera del candado, y dejamos la sección crítica limitada a la parte que sí verifica y muta estado compartido, protegida con un `ReentrantLock` privado:
 
 ```java
 Position next = new Position(head.x() + dir.dx, head.y() + dir.dy).wrap(width, height);
@@ -213,17 +197,17 @@ try {
 }
 ```
 
-**Justificación:** se conserva la invariante de negocio (cada movimiento es atómico frente a los demás), pero el tiempo de retención del candado se limita a operaciones O(1) sobre colecciones. Los hilos solo se serializan durante la micro-transacción del paso, no durante el cálculo previo ni el sueño entre ticks, maximizando el paralelismo real de los hilos virtuales.
+**Por qué funciona:** se mantiene la regla de negocio (cada movimiento sigue siendo atómico respecto a los demás), pero el candado se retiene solo durante operaciones O(1) sobre colecciones. Los hilos se serializan únicamente durante esa micro-transacción, no durante el cálculo previo ni el sueño entre ticks, así que el paralelismo real de los hilos virtuales queda mucho mejor aprovechado.
 
 ---
 
-### 2.7. `randomEmpty()` determinista — eliminación del re-intento probabilístico
+### 2.7. `randomEmpty()` determinista — nada de reintentos al azar
 
 **Archivo:** `core/Board.java`
 
-**Riesgo original:** el método usaba un `do-while` que sorteaba posiciones aleatorias hasta hallar una libre (con un contador `guard` como límite). Es una **espera activa encubierta**: a medida que el tablero se llena, el hilo quema ciclos de CPU en reintentos fallidos, y lo hace **dentro del candado del tablero**, amplificando la contención para todas las serpientes.
+**El problema:** el método hacía un `do-while` que sorteaba posiciones al azar hasta encontrar una libre, con un contador `guard` como tope. Es, básicamente, una espera activa disfrazada: mientras más lleno está el tablero, más intentos fallidos hace el hilo, y encima los hace dentro del candado del tablero, así que la contención le pega a todas las serpientes, no solo a la que está buscando espacio.
 
-**Corrección aplicada:** selección determinista: se construye una vez la lista de celdas libres y se elige una uniformemente al azar; si no hay celdas libres se retorna `null` y el llamador omite el spawn:
+**Qué hicimos:** una selección determinista. Construimos una vez la lista de celdas libres y elegimos una al azar entre esas; si no queda ninguna libre, devolvemos `null` y el que llamó simplemente se salta el spawn:
 
 ```java
 List<Position> free = new ArrayList<>(width * height);
@@ -233,23 +217,23 @@ for (int x = 0; x < width; x++)
 return free.isEmpty() ? null : free.get(rnd.nextInt(free.size()));
 ```
 
-**Justificación:** el costo pasa a ser acotado y predecible — O(W×H) sobre una cuadrícula de 35×28 = 980 celdas, ejecutado solo cuando un ratón es comido — en lugar de aleatorio y no acotado. Se elimina el giro de CPU bajo candado y el comportamiento deja de depender de la densidad de ocupación del tablero.
+**Por qué funciona:** el costo queda acotado y predecible —O(W×H) sobre una cuadrícula de 35×28, es decir 980 celdas, y solo se ejecuta cuando un ratón se come— en vez de ser aleatorio y sin techo. Se elimina el giro de CPU adentro del candado, y el comportamiento ya no depende de qué tan lleno esté el tablero.
 
 ---
 
 ## 3) Control de ejecución seguro (UI)
 
-El botón único `Action` se reemplazó por una máquina de estados con tres controles conceptuales — **Iniciar / Pausar / Reanudar** — y, al pausar, la UI muestra de forma consistente la **serpiente viva más larga** y la **peor serpiente** (la que primero murió). El reto de concurrencia aquí es que *la suspensión no es instantánea*: al pulsar Pausar, cada hilo virtual puede estar dormido (`Thread.sleep`, hasta 80 ms) o dentro de `board.step()`, así que hay que coordinar antes de leer el estado.
+Cambiamos el botón único `Action` por una máquina de estados con tres controles conceptuales —Iniciar, Pausar y Reanudar— y, al pausar, la UI muestra de forma consistente la serpiente viva más larga y la peor serpiente (la que murió primero). El reto de concurrencia acá es que la suspensión no es instantánea: cuando se pulsa Pausar, cada hilo puede estar dormido en `Thread.sleep` (hasta 80 ms) o metido adentro de `board.step()`, así que hay que coordinar antes de leer cualquier estado.
 
 ---
 
-### 3.1. Máquina de estados de la UI: Iniciar / Pausar / Reanudar
+### 3.1. Máquina de estados de la UI
 
 **Archivo:** `ui/legacy/SnakeApp.java`
 
-**Riesgo original:** el juego arrancaba solo en el constructor (`clock.start()` + envío inmediato de los runners) y el botón alternaba dos textos (`Action`/`Resume`) usando el **texto del botón como estado**, una fuente de verdad frágil y no atómica.
+**El problema:** el juego arrancaba solo dentro del constructor (`clock.start()` más el envío inmediato de todos los runners), y el botón alternaba entre dos textos ("Action" y "Resume") usando ese mismo texto como fuente de verdad del estado. Es frágil y no es una operación atómica.
 
-**Corrección aplicada:** enum explícito `UiState { STOPPED, RUNNING, PAUSED }` gobernado exclusivamente en el EDT:
+**Qué hicimos:** un enum explícito, `UiState { STOPPED, RUNNING, PAUSED }`, manejado siempre desde el EDT:
 
 ```java
 private void onActionButton() {
@@ -261,17 +245,17 @@ private void onActionButton() {
 }
 ```
 
-**Justificación:** todas las transiciones ocurren en el EDT (listeners de Swing), por lo que la máquina de estados no necesita candados: el propio EDT serializa los eventos. El arranque diferido (`startGame()` envía los runners solo al pulsar Iniciar) garantiza que ningún hilo corra en estado STOPPED, y que `PauseControl` conozca de antemano el número exacto de participantes.
+**Por qué funciona:** todas las transiciones pasan por el EDT (los listeners de Swing), así que la máquina de estados no necesita ningún candado propio: el EDT ya serializa los eventos por su cuenta. Como el arranque queda diferido (`startGame()` es el que manda los runners, solo cuando se aprieta Iniciar), nunca hay un hilo corriendo mientras el estado sigue en STOPPED, y `PauseControl` ya sabe de antemano cuántos participantes va a tener que coordinar.
 
 ---
 
-### 3.2. Semántica de muerte necesaria para "la peor serpiente"
+### 3.2. Para que exista "la peor serpiente" hace falta que las serpientes puedan morir
 
 **Archivos:** `core/Snake.java`, `core/RaceTracker.java` (nuevo), `concurrency/SnakeRunner.java`
 
-**Riesgo original:** el modelo no tenía muerte: al chocar con un obstáculo la serpiente giraba al azar y seguía. Sin muertes no existe "la que primero murió" ni una carrera con sobrevivientes.
+**El problema:** en el modelo original no había muerte: al chocar contra un obstáculo, la serpiente giraba al azar y seguía como si nada. Sin muertes no existe "la primera en morir" ni tampoco una carrera con sobrevivientes reales.
 
-**Corrección aplicada:** chocar con un obstáculo ahora es **letal**: el runner registra la muerte y termina su bucle:
+**Qué hicimos:** ahora chocar con un obstáculo es letal. El runner registra la muerte y sale de su bucle:
 
 ```java
 if (res == Board.MoveResult.HIT_OBSTACLE) {
@@ -284,19 +268,19 @@ if (res == Board.MoveResult.HIT_OBSTACLE) {
 }
 ```
 
-`RaceTracker` asigna el orden de muerte con `AtomicInteger.incrementAndGet()` guardado en un `ConcurrentHashMap<Snake,Integer>`; `longestAlive()` filtra las vivas y maximiza `Snake::length`; `worstSnake()` toma la muerte con menor ordinal.
+`RaceTracker` va asignando el orden de muerte con `AtomicInteger.incrementAndGet()`, guardado en un `ConcurrentHashMap<Snake,Integer>`. `longestAlive()` filtra las que siguen vivas y se queda con la de mayor `Snake::length`; `worstSnake()` toma la muerte con el ordinal más chico.
 
-**Justificación:** cada serpiente tiene un **único escritor** (su propio runner): el flag `dead` es `volatile`, la longitud se lee bajo el monitor privado del cuerpo (`bodyLock`) y el mapa de muertes es concurrente. Así, cualquier lectura individual es segura en todo momento, y la coherencia *global* del resumen se resuelve con la barrera de la sección 3.3, no con bloqueos adicionales.
+**Por qué funciona:** cada serpiente tiene un único hilo que la escribe (su propio runner): el flag `dead` es `volatile`, la longitud se lee bajo el candado privado del cuerpo (`bodyLock`), y el mapa de muertes es concurrente. Con eso, cualquier lectura individual queda garantizada como segura en todo momento; la coherencia del resumen global se resuelve aparte, con la barrera que explicamos en el punto 3.3, no metiendo más candados.
 
 ---
 
-### 3.3. La suspensión no es instantánea: barrera de quiescencia
+### 3.3. La suspensión no es instantánea: una barrera de quiescencia
 
 **Archivos:** `concurrency/PauseControl.java`, `ui/legacy/SnakeApp.java`
 
-**Riesgo original:** si la UI leyera el estado justo después de `pause()`, algunos runners seguirían ejecutando pasos durante hasta un período de sleep completo: el resumen mostraría un estado "a medias" (una serpiente ya avanzó tras la foto y otra aún no llega a la barrera). Un sondeo tipo `while (!todosPausados) sleep(1)` sería además una espera activa.
+**El problema:** si la UI leyera el estado justo después de llamar a `pause()`, algunos runners podían seguir dando pasos durante todo lo que les faltara de su `sleep`. El resumen mostraría un estado a medias: una serpiente que ya avanzó después de la "foto" y otra que todavía no llegó a detenerse. Sondear con algo como `while (!todosPausados) sleep(1)` habría sido, otra vez, espera activa.
 
-**Corrección aplicada:** `PauseControl` extiende su condición con un **quórum por ciclo de pausa**: al pausar crea un `CountDownLatch(activeParties)`; cada runner lo cuenta abajo al llegar a la barrera (`awaitIfPaused()`), y un runner que muere o termina hace `retire()` (decrementa el quórum y cuenta abajo si la pausa ya estaba activa). El coordinador espera con timeout:
+**Qué hicimos:** `PauseControl` incorpora un quórum por cada ciclo de pausa: al pausar se crea un `CountDownLatch(activeParties)`; cada runner lo cuenta hacia abajo cuando llega a la barrera (dentro de `awaitIfPaused()`), y una serpiente que muere o termina hace `retire()`, que también descuenta del quórum si la pausa ya estaba activa. El coordinador espera con un timeout:
 
 ```java
 private void pauseGame() {
@@ -310,34 +294,34 @@ private void pauseGame() {
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();
     }
-    SwingUtilities.invokeLater(gamePanel::repaint);  // 4) pintar estable
+    SwingUtilities.invokeLater(gamePanel::repaint);  // pintar el estado ya estable
   });
 }
 ```
 
-**Justificación:** cuando el latch llega a cero hay garantía de **quiescencia**: ningún runner vivo puede estar dentro de `step()` — todos están estacionados en la barrera o retirados — por lo que el estado del juego está congelado y toda lectura agregada es coherente. La espera se hace en un hilo virtual aparte para **no bloquear jamás el EDT** (la UI sigue respondiendo; si el usuario reanuda antes de alcanzar la cuiescencia, `awaitSuspension` retorna y el repintado pendiente simplemente muestra el estado vivo). El timeout acota el peor caso ante cualquier anomalía. Se usa `CountDownLatch` (one-shot por ciclo) en lugar de `Phaser` porque el quórum se recrea en cada pausa y los miembros solo se retiran, nunca se re-registran.
+**Por qué funciona:** cuando el latch llega a cero tenemos la garantía de quiescencia: ningún runner vivo puede seguir dentro de `step()`, todos están estacionados en la barrera o ya se retiraron, así que el estado del juego queda congelado y cualquier lectura agregada es coherente. Esperamos en un hilo virtual aparte para no bloquear jamás el EDT (la UI sigue respondiendo; si el usuario reanuda antes de llegar a la quiescencia, `awaitSuspension` simplemente retorna y el repintado pendiente muestra el estado vivo, sin drama). El timeout acota el peor caso por si algo raro pasara. Usamos `CountDownLatch` de un solo uso por ciclo, en vez de algo como `Phaser`, porque el quórum se vuelve a armar en cada pausa y los miembros solo se van retirando, nunca se vuelven a registrar.
 
 ---
 
-### 3.4. Resumen sin tearing en la barra de estado
+### 3.4. Un resumen sin tearing en la barra de estado
 
 **Archivo:** `ui/legacy/SnakeApp.java` (`GamePanel`)
 
-**Riesgo original:** dibujar el resumen leyendo datos hilo por hilo puede combinar momentos temporales distintos (*tearing*): p. ej., longitud de la serpiente A posterior a la pausa con longitud de B anterior.
+**El problema:** si el resumen se arma leyendo los datos serpiente por serpiente, se pueden mezclar momentos distintos en el tiempo (tearing): por ejemplo, la longitud de la serpiente A ya después de la pausa, combinada con la de B todavía antes.
 
-**Corrección aplicada:** `GamePanel` recibe un `Supplier<String>` de estado y lo pinta en la franja inferior reservada (+40 px):
+**Qué hicimos:** `GamePanel` recibe un `Supplier<String>` con el estado y lo pinta en la franja inferior que le reservamos (+40 px):
 
 ```text
 Estado: PAUSED | Más larga viva: J1 (long. 12) | Peor: J2 (murió 1º)
 ```
 
-**Justificación:** el texto se construye durante `paintComponent` (EDT) consultando `RaceTracker`. En PAUSED esa lectura ocurre **después** de la barrera de quiescencia (sección 3.3), por lo que refleja una instantánea global consistente; además, como tanto el repintado post-pausa como un hipotético `resume()` se serializan en el EDT, no puede mostrarse un resumen mientras los hilos ya corren. Durante RUNNING el marcador se recalcula por fotograma y puede estar ligeramente desfasado (lecturas débilmente consistentes), lo cual es aceptable: el valor autoritativo es el capturado al pausar.
+**Por qué funciona:** ese texto se arma durante `paintComponent` (en el EDT), consultando `RaceTracker`. En PAUSED, esa lectura ocurre después de la barrera de quiescencia del punto 3.3, así que refleja una foto global consistente. Y como tanto el repintado tras la pausa como un eventual `resume()` quedan serializados en el EDT, es imposible mostrar un resumen mientras los hilos ya están corriendo de nuevo. Durante RUNNING el marcador se recalcula cada frame y puede quedar un poquito desfasado (lecturas débilmente consistentes), lo cual nos parece aceptable: el valor que de verdad importa es el que se captura al pausar.
 
 ---
 
 ## 4) Robustez bajo carga
 
-Para esta parte se hizo la velocidad y la población configurables por propiedades de sistema, se construyó un **arnés de estrés automatizado** (`src/test/java/co/eci/snake/stress/LoadStressTest.java`) que ejercita los mismos caminos de concurrencia que la UI real pero sin Swing, y se corrió con **25 serpientes a velocidad ~40×**. El arnés encontró **un bug real de spawn** que solo se manifiesta con N alto, documentado en 4.3.
+Para esta parte hicimos configurables la velocidad y el número de serpientes por propiedades de sistema, armamos un arnés de estrés automatizado (`src/test/java/co/eci/snake/stress/LoadStressTest.java`) que ejercita los mismos caminos de concurrencia que la UI real pero sin Swing de por medio, y lo corrimos con 25 serpientes a una velocidad de más o menos 40 veces la normal. El arnés nos encontró un bug real de spawn que solo se manifiesta con N alto, y lo documentamos en el punto 4.3.
 
 ---
 
@@ -352,13 +336,13 @@ this.baseSleepMs = Integer.getInteger("snake.baseSleepMs", 80);
 this.turboSleepMs = Integer.getInteger("snake.turboSleepMs", 40);
 ```
 
-Ejecución bajo carga extrema:
+Para correr bajo carga extrema:
 
 ```bash
 mvn exec:java -Dsnakes=25 -Dsnake.baseSleepMs=2 -Dsnake.turboSleepMs=1
 ```
 
-**Justificación:** los valores por defecto no cambian (80/40 ms); las propiedades permiten llevar el sistema al régimen donde las carreras se manifiestan (cientos de pasos por segundo, 25 escritores concurrentes sobre el tablero) sin tocar código.
+**Por qué funciona:** los valores por defecto no cambian (80/40 ms), pero estas propiedades nos dejan llevar el sistema al régimen donde las carreras realmente se manifiestan —cientos de pasos por segundo, 25 escritores concurrentes sobre el tablero— sin tener que tocar código para probarlo.
 
 ---
 
@@ -366,78 +350,78 @@ mvn exec:java -Dsnakes=25 -Dsnake.baseSleepMs=2 -Dsnake.turboSleepMs=1
 
 **Archivo:** `src/test/java/co/eci/snake/stress/LoadStressTest.java`
 
-Reproduce fielmente los cuatro actores concurrentes del juego:
+Reproduce los cuatro actores concurrentes del juego real:
 
 | Actor | Equivalente en el juego | Carga |
 |-------|------------------------|-------|
-| 25 `SnakeRunner` en hilos virtuales | hilos de serpientes | paso cada 2 ms (turbo 1 ms) ≈ **40× velocidad normal** |
-| 2 "martillos de teclado" | listeners del EDT | ~220 000 giros concurrentes vía `turn()` (CAS sobre dirección) |
-| 1 "simulador de render" | `paintComponent` | 4 100+ fotogramas: itera ratones/obstáculos/turbos/teleports y `snapshot()` de las 25 serpientes mientras todo muta |
-| Ciclos de pausa/reanudar | botón Pausar/Reanudar | 12 ciclos en 8 s, cada uno esperando la **barrera de quiescencia** (3.3) antes de verificar |
+| 25 `SnakeRunner` en hilos virtuales | hilos de serpientes | paso cada 2 ms (turbo 1 ms), unas 40 veces la velocidad normal |
+| 2 "martillos de teclado" | listeners del EDT | ~220 000 giros concurrentes vía `turn()` (CAS sobre la dirección) |
+| 1 "simulador de render" | `paintComponent` | más de 4 100 fotogramas: itera ratones, obstáculos, turbos y teleports, y hace `snapshot()` de las 25 serpientes mientras todo lo demás sigue mutando |
+| Ciclos de pausa/reanudar | botón Pausar/Reanudar | 12 ciclos en 8 segundos, cada uno esperando la barrera de quiescencia del punto 3.3 antes de verificar nada |
 
-Durante los ciclos de pausa se ejecutan verificaciones **estrictas** (estado congelado garantizado); durante el render simulado, verificaciones estructurales continuas.
+Durante los ciclos de pausa corremos verificaciones estrictas (el estado tiene que estar realmente congelado); durante el render simulado, verificaciones más estructurales, en continuo.
 
 ---
 
-### 4.3. Bug encontrado por la prueba: spawn fuera del tablero con N alto
+### 4.3. Un bug que encontramos gracias a la prueba: spawn fuera del tablero con N alto
 
-**Síntoma:** la primera corrida falló con `Posición fuera del tablero: Position[x=35, y=24]` (el tablero es 35×28, coordenadas válidas 0..34).
+**El síntoma:** la primera corrida falló con `Posición fuera del tablero: Position[x=35, y=24]` (el tablero es de 35×28, así que las coordenadas válidas van de 0 a 34).
 
-**Causa raíz:** precedencia de operadores en la fórmula de spawn heredada del código original:
+**La causa:** una precedencia de operadores mal puesta en la fórmula de spawn que venía del código original:
 
 ```java
-int x = 2 + (i * 3) % board.width();   // evalúa como 2 + ((i*3) % width)
+int x = 2 + (i * 3) % board.width();   // se evalúa como 2 + ((i*3) % width)
 ```
 
-Con `i = 11`: `2 + (33 % 35) = 35` → **serpiente nace fuera del tablero**. Con N ≤ 10 nunca ocurre (los índices pequeños no alcanzan el límite); con `-Dsnakes=20+` aparece de inmediato. Es exactamente el tipo de defecto que la Parte 4 busca: latente hasta que la carga lo expone.
+Con `i = 11` da `2 + (33 % 35) = 35`, y la serpiente nace fuera del tablero. Con N ≤ 10 esto nunca pasa, porque los índices chicos no llegan a rozar el límite; en cuanto se sube a `-Dsnakes=20` o más, aparece de inmediato. Es exactamente el tipo de bug que busca esta parte 4: estaba ahí desde el principio, pero solo la carga lo saca a la luz.
 
-**Corrección:** parentizar explícitamente en `SnakeApp` (y en el arnés):
+**La corrección:** poner los paréntesis donde correspondía, tanto en `SnakeApp` como en el arnés:
 
 ```java
 int x = (2 + (i * 3)) % board.width();
 int y = (2 + (i * 2)) % board.height();
 ```
 
-**Lección:** ninguna cantidad de sincronización corrige un dato inválido de nacimiento; las invariantes de dominio ("toda posición está dentro del tablero") deben validarse también en los bordes de creación, no solo en los caminos concurrentes.
+**Lo que nos deja esto:** ninguna cantidad de sincronización arregla un dato que nace inválido. Invariantes de dominio como "toda posición debe estar dentro del tablero" también hay que validarlas en los bordes de creación, no solo en los caminos concurrentes.
 
 ---
 
-### 4.4. Invariantes verificadas
+### 4.4. Invariantes que verificamos
 
-**En cuiescencia (pausa confirmada por el quórum — lectura globalmente coherente):**
+**En quiescencia (pausa ya confirmada por el quórum, o sea con una lectura globalmente coherente):**
 
-1. `length() == snapshot().size()` para todas las serpientes (coherencia cuerpo/longitud).
-2. Todas las posiciones de todos los cuerpos dentro de `[0,W)×[0,H)`.
-3. Serpientes muertas **congeladas**: cabeza idéntica entre ciclos consecutivos (no hay "zombis" que sigan avanzando).
-4. Serpientes vivas **avanzaron** entre ciclos (la suspensión no deja hilos estancados silenciosamente).
-5. Órdenes de muerte únicos y positivos; `worstSnake()` coincide con el mínimo ordinal; `longestAlive()` coincide con el máximo real y nunca está muerta.
-6. Teleports: exactamente 2 pares y mapeo **involutivo** (`tp.get(tp.get(a)) == a`).
-7. Ratones/obstáculos/turbos dentro de la capacidad física del tablero.
+1. `length() == snapshot().size()` en todas las serpientes: el cuerpo y la longitud reportada tienen que coincidir.
+2. Todas las posiciones de todos los cuerpos caen dentro de `[0,W)×[0,H)`.
+3. Las serpientes muertas quedan congeladas de verdad: misma cabeza entre ciclos consecutivos, sin "zombis" que sigan avanzando.
+4. Las serpientes vivas sí avanzaron entre ciclos: la suspensión no deja ningún hilo estancado sin que nos demos cuenta.
+5. Los órdenes de muerte son únicos y positivos; `worstSnake()` coincide con el ordinal más chico; `longestAlive()` coincide con la más larga real y nunca es una que ya murió.
+6. Los teleports son exactamente 2 pares, con mapeo involutivo (`tp.get(tp.get(a)) == a`).
+7. Ratones, obstáculos y turbos siempre dentro de la capacidad física del tablero.
 
-**En cada fotograma simulado (lecturas débilmente consistentes, como el EDT real):**
+**En cada frame simulado (lecturas débilmente consistentes, igual que en el EDT real):**
 
-8. Ninguna iteración sobre colecciones vivas lanza `ConcurrentModificationException`.
-9. Cuerpos nunca vacíos ni con posiciones fuera del tablero.
-10. Agregados de `RaceTracker` (`longestAlive`, `worstSnake`) nunca fallan ni devuelven muertas como "vivas más largas".
+8. Ninguna iteración sobre colecciones "vivas" lanza `ConcurrentModificationException`.
+9. Los cuerpos nunca aparecen vacíos ni con posiciones fuera del tablero.
+10. Los agregados de `RaceTracker` (`longestAlive`, `worstSnake`) nunca fallan ni devuelven una serpiente muerta como si fuera "la más larga viva".
 
-**Anti-deadlock:** tras `shutdownNow()`, `awaitTermination(15 s)` confirma que los 25 runners terminan limpios (la interrupción atraviesa `Condition.await`, `CountDownLatch.await` y `Thread.sleep`). Tres corridas completas consecutivas en verde.
+**Contra deadlocks:** después de `shutdownNow()`, `awaitTermination(15 s)` confirma que las 25 serpientes terminan limpias (la interrupción atraviesa sin problema `Condition.await`, `CountDownLatch.await` y `Thread.sleep`). Corrimos el test tres veces seguidas y las tres pasaron.
 
 ---
 
-### 4.5. Teleports y turbo: ¿introducen carreras?
+### 4.5. ¿Los teleports y el turbo meten carreras nuevas?
 
-Análisis regla por regla bajo carga:
+Revisamos regla por regla bajo carga:
 
-- **Teleports:** el mapa se construye una vez en el constructor y **nunca muta** después; los runners lo reciben mediante publicación segura (`submit()` establece happens-before). Las lecturas están libres de carrera por construcción; la involutividad verificada en cada ciclo garantiza que ningún teleport quedó apuntando a un destino inexistente. El salto ocurre **dentro** de `stepLock`, así que dos serpientes que llegan simultáneamente al mismo portal se serializan: ambas cruzan, en orden total bien definido.
-- **Consumo de ítems:** `mice.remove(next)` / `turbo.remove(next)` son atómicos respecto de otras serpientes porque toda la transacción del paso está bajo `stepLock` (2.6): **dos serpientes no pueden comerse el mismo ratón/turbo**, y el respawn posterior también es atómico frente a terceros.
-- **Turbo (efecto temporal):** `turboTicks` vive en el runner, es estado **single-writer** (solo su dueño lo lee/escribe); no hay compartición, luego no hay carrera. La velocidad resultante solo afecta su propio ritmo de `sleep`.
-- **Respawn cuando el tablero se llena:** `randomEmpty()` determinista retorna `null` si no hay celdas libres y el llamador omite el alta (2.7): sin excepciones ni bucles de reintento aun con 25 serpientes engordando y obstáculos creciendo (observado: 4 → 18 obstáculos durante el estrés).
+- **Teleports:** el mapa se arma una sola vez en el constructor y nunca vuelve a cambiar; los runners lo reciben mediante publicación segura (`submit()` establece el *happens-before* que necesitamos). Como no cambia, las lecturas quedan libres de carrera por construcción, y la involutividad que verificamos en cada ciclo confirma que ningún teleport quedó apuntando a un destino que no existe. El salto en sí ocurre dentro de `stepLock`, así que si dos serpientes llegan al mismo portal casi al mismo tiempo, quedan serializadas: las dos cruzan, pero en un orden bien definido.
+- **Comerse ítems:** `mice.remove(next)` y `turbo.remove(next)` son atómicos respecto de las otras serpientes porque toda la transacción del paso queda bajo `stepLock` (ver 2.6). Dos serpientes no pueden comerse el mismo ratón o el mismo turbo, y el respawn que viene después también queda a salvo de terceros.
+- **Turbo (el efecto temporal):** `turboTicks` vive en el propio runner, es estado de un solo escritor: solo su dueño lo lee y lo escribe. No hay nada compartido ahí, así que no hay carrera posible. Lo único que afecta es el ritmo de `sleep` de esa serpiente en particular.
+- **Respawn cuando el tablero se llena:** `randomEmpty()`, ya determinista, devuelve `null` si no queda ninguna celda libre, y quien lo llama simplemente se salta el alta (ver 2.7). No vimos ninguna excepción ni ciclos de reintento, ni siquiera con 25 serpientes engordando y obstáculos multiplicándose (los vimos pasar de 4 a 18 durante el estrés).
 
 ---
 
 ### 4.6. Resultados
 
-Tres corridas consecutivas de `mvn test` en verde (extracto):
+Tres corridas seguidas de `mvn test`, todas en verde (un extracto):
 
 ```text
 STRESS OK: serpientes=25, ciclos pausa=12, frames simulados=4146,
@@ -446,8 +430,4 @@ STRESS OK: serpientes=25, ciclos pausa=12, frames simulados=4114, ...
 STRESS OK: serpientes=25, ciclos pausa=12, frames simulados=4095, ...
 ```
 
-Sin `ConcurrentModificationException`, sin lecturas inconsistentes, sin deadlocks, sin zombis, con reglas de teleports/turbo íntegras.
-
----
-
-
+Sin `ConcurrentModificationException`, sin lecturas inconsistentes, sin deadlocks, sin serpientes zombis, y con las reglas de teleports y turbo intactas.

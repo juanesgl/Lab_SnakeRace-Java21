@@ -1,18 +1,16 @@
 # Parte I — (Calentamiento) wait/notify en un programa multi-hilo
 
-Link del repositorio con el código modificado: 
-
+Link del repositorio con el código modificado:
 
 [Repo modificado](https://github.com/juanesgl/wait-notify-excercise)
 
-
 ---
 
-Para esta parte lo que realizamos fue una pequeña modificacíón de las clases ```Control``` y ```PrimeFinderThread``` 
+Para esta parte no tocamos casi nada de la lógica original: lo que hicimos fue modificar las clases `Control` y `PrimeFinderThread` para meter la pausa periódica que pide el enunciado.
 
-#### Modificación para ```Control``` 
+#### Modificación en `Control`
 
-```java 
+```java
 
     /* Otro código 
     .
@@ -27,7 +25,7 @@ Para esta parte lo que realizamos fue una pequeña modificacíón de las clases 
         }
 
 
-    /*Código nuevo */
+    /* Código nuevo */
 
         Scanner scanner = new Scanner(System.in);
 
@@ -90,12 +88,12 @@ Para esta parte lo que realizamos fue una pequeña modificacíón de las clases 
 
 ```
 
-#### Modificación para ```PrimeFinderThread```
+#### Modificación en `PrimeFinderThread`
 
 ```java
 
     /* 
-    Códgo exacto 
+    Código exacto 
     . 
     .
     .
@@ -130,46 +128,32 @@ Para esta parte lo que realizamos fue una pequeña modificacíón de las clases 
 
 ```
 
-## Diseño de sincronización (Control de pausa/reanudación)
+## Diseño de sincronización (control de pausa/reanudación)
 
-### 1. ¿Qué lock (Monitor) se utiliza?
+### 1. ¿Qué lock (monitor) usamos?
 
-El monitor de sincronización utilizado es la **instancia compartida del objeto `Control`**, usando `this` como cerrojo dentro de los bloques o métodos `synchronized`.
+Usamos la propia instancia de `Control` como monitor, es decir `this` dentro de los bloques `synchronized`. Como ese objeto es el que comparten el hilo principal (el que decide cuándo pausar) y todos los `PrimeFinderThread`, con un solo candado nos alcanza para que la lectura y la escritura del estado de pausa nunca se crucen.
 
-Como este objeto es compartido entre el hilo principal de control y los hilos de búsqueda (`PrimeFinderThread`), tanto la modificación del estado como la comprobación de la pausa se realizan de forma sincronizada. De esta manera, se evita que dos hilos accedan o modifiquen el estado al mismo tiempo.
+### 2. ¿Cuál es la condición?
 
-### 2. ¿Cuál es la condición (Predicate)?
+La condición es simplemente si el sistema está pausado o no (`paused`). Cada hilo trabajador la revisa dentro de un `while` y no de un `if`, porque un `wait()` se puede despertar sin que la condición realmente haya cambiado (el clásico *spurious wakeup*). Si eso llega a pasar, el hilo simplemente vuelve a dormirse en vez de seguir de largo.
 
-La condición que se evalúa es el **estado de pausa del sistema**, representado, por ejemplo, mediante un indicador booleano como `isPaused()`.
+### 3. ¿Cómo evitamos el busy-waiting?
 
-- Mientras el sistema se encuentre pausado, los hilos de búsqueda deben detener temporalmente su ejecución.
-- La condición se comprueba dentro de un ciclo `while`, ya que un hilo puede despertarse de un `wait()` sin que realmente haya cambiado la condición (**spurious wakeup**).
-- Por esto, al despertarse, el hilo vuelve a comprobar si realmente puede continuar.
+La idea era no dejar ningún hilo dando vueltas en algo como `while (paused);`, gastando CPU sin hacer nada útil. Por eso, cuando el sistema está pausado, el hilo trabajador llama a `wait()` sobre el monitor: eso lo suspende de verdad (no consume ciclos de CPU) y además libera el candado, para que el hilo principal pueda entrar a leer y modificar `paused` sin quedar bloqueado esperándolo. Cuando llega el momento de reanudar, el hilo se despierta solo, gracias a la notificación.
 
-### 3. ¿Cómo se evita el Busy-Waiting?
+### 4. ¿Cómo evitamos perder notificaciones (lost wakeups)?
 
-Se evita el **busy-waiting** al no utilizar ciclos de espera activa como `while (paused);`, ya que estos harían que el hilo consumiera CPU constantemente sin realizar trabajo útil.
+Este fue el punto que más cuidado nos dio, y lo resolvimos combinando tres cosas:
 
-En cambio, cuando el sistema está pausado, el hilo utiliza `wait()` sobre el monitor. Esto hace que el hilo quede suspendido mientras espera y, además, **libera el monitor**, permitiendo que otros hilos puedan acceder al objeto `Control` y realizar las operaciones necesarias.
+- Todo lo que toca `paused` —leerlo o cambiarlo— pasa por el mismo monitor (`synchronized (this)` o métodos `synchronized`), así que no hay forma de que un hilo cambie el estado justo en el instante en que otro lo está revisando.
+- Comprobamos la condición dentro de un `while`, no de un `if`: si un hilo se despierta antes de tiempo, o incluso de más, vuelve a comprobar y sigue esperando si todavía no le toca continuar.
+- Usamos `notifyAll()` en lugar de `notify()`. Con varios hilos trabajadores esperando sobre el mismo monitor, `notify()` solo despertaría a uno al azar y los demás podrían quedarse dormidos para siempre; con `notifyAll()` todos se despiertan, cada uno revisa la condición por su cuenta y sigue su camino (o vuelve a esperar si aún no corresponde).
 
-Cuando el sistema cambia nuevamente a un estado de ejecución, el hilo puede ser notificado y continuar su trabajo.
+En resumen: mismo monitor + `wait()` dentro de un `while` + `notifyAll()` fue lo que nos permitió pausar y reanudar el programa sin espera activa y sin arriesgarnos a que algún hilo se quedara esperando una notificación que ya había pasado.
 
-### 4. ¿Cómo se evitan los Lost Wakeups?
+---
 
-Los **lost wakeups** se evitan principalmente asegurando que la comprobación de la condición, el cambio de estado y la notificación se realicen utilizando el **mismo monitor**.
-
-Esto se consigue mediante:
-
-- **Protección mediante el monitor:** tanto la lectura del estado de pausa por parte de los hilos secundarios como la modificación de dicho estado por parte del hilo principal se realizan dentro de bloques `synchronized` sobre el mismo objeto. Así, la comprobación de la condición y la notificación se realizan de forma segura.
-
-- **Uso de `while`:** después de salir de `wait()`, el hilo vuelve a comprobar la condición. Esto permite manejar tanto despertares espurios como situaciones en las que el hilo es notificado, pero todavía no puede continuar.
-
-- **Uso de `notifyAll()`:** al cambiar el estado de pausa, se utiliza `notifyAll()` en lugar de `notify()`. De esta forma, todos los hilos que estén esperando en el monitor tienen la oportunidad de despertarse y comprobar nuevamente la condición.
-
-En conjunto, el uso del **mismo monitor + `wait()` + `while` + `notifyAll()`** permite controlar la pausa y reanudación sin recurrir a espera activa y reduciendo el riesgo de perder notificaciones.
-
---- 
-
-## Prueba de que funciona 
+## Prueba de que funciona
 
 ![Foto de que si funciona](../img/part1.png)

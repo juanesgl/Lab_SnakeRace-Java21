@@ -49,12 +49,12 @@ mvn -q -DskipTests exec:java -Dsnakes=4
 
 ## Reglas del juego (resumen)
 
-- **N serpientes** corren de forma autónoma (cada una en su propio hilo).
-- **Ratones**: al comer uno, la serpiente **crece** y aparece un **nuevo obstáculo**.
-- **Obstáculos**: si la cabeza entra en un obstáculo hay **rebote**.
-- **Teletransportadores** (flechas rojas): entrar por uno te **saca por su par**.
-- **Rayos (Turbo)**: al pisarlos, la serpiente obtiene **velocidad aumentada** temporal.
-- Movimiento con **wrap-around** (el tablero “se repite” en los bordes).
+- **N serpientes** corren de forma autónoma, cada una en su propio hilo, sin que nadie las controle desde afuera.
+- **Ratones**: si una serpiente se come uno, crece y aparece un **nuevo obstáculo** en el tablero.
+- **Obstáculos**: si la cabeza choca contra uno, la serpiente rebota.
+- **Teletransportadores** (las flechas rojas): entrar por uno te saca por su pareja, al otro lado del tablero.
+- **Rayos (turbo)**: pisarlos le da a la serpiente una racha de velocidad aumentada.
+- El tablero tiene *wrap-around*: si te sales por un borde, apareces por el contrario.
 
 ---
 
